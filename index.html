@@ -1192,6 +1192,7 @@ select option{background:#1a1b2e}
 
 <div id="toast" class="toast"></div>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script>
 // ── One-time migration: qp_* → truss_* (carries over any pre-rename data) ──
 (function(){ if(localStorage.getItem('truss_migrated'))return;
@@ -1199,6 +1200,89 @@ select option{background:#1a1b2e}
     if(k&&k.startsWith('qp_')&&localStorage.getItem('truss_'+k.slice(3))===null){localStorage.setItem('truss_'+k.slice(3),localStorage.getItem(k));}}
   localStorage.setItem('truss_migrated','1');
 })();
+
+// ════════════════════════════════════════
+// SUPABASE (real auth)
+// ════════════════════════════════════════
+const SUPABASE_URL = 'https://oqlpkmhwhdleknvbyhsy.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_Gr0vqwkGdwiIzgAVjszFBA_b3wkZoxq';
+const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const authRedirect = location.origin + location.pathname;
+// Map a Supabase auth user onto the app's currentUser shape (plan/usage stay local for now)
+function mapUser(su){
+  const stored = JSON.parse(localStorage.getItem('truss_user')||'null') || {};
+  return { id:su.id, email:su.email, name:(su.user_metadata&&su.user_metadata.name)||stored.name||su.email,
+    plan:stored.plan||'free', proposalCount:stored.proposalCount||0, proposalMonth:stored.proposalMonth||'' };
+}
+function authErr(el,msg){ el.textContent=msg; el.classList.add('show'); }
+// Handle the password-reset link the user clicks in their email
+sb.auth.onAuthStateChange((event)=>{
+  if(event==='PASSWORD_RECOVERY'){
+    const np=prompt('Set a new password (at least 6 characters):');
+    if(np&&np.length>=6){ sb.auth.updateUser({password:np}).then(({error})=>showToast(error?error.message:'Password updated — you can sign in now')); }
+  }
+});
+
+// ════════════════════════════════════════
+// CLOUD SYNC (Supabase user_data — one JSON doc per user)
+// ════════════════════════════════════════
+let _cloudTimer=null, _cloudReady=false;
+function cloudPayload(){
+  return { profile, proposals, settings, pricebook, invoices, clients:clientMeta,
+    account:{ plan:currentUser&&currentUser.plan||'free', proposalCount:currentUser&&currentUser.proposalCount||0, proposalMonth:currentUser&&currentUser.proposalMonth||'' } };
+}
+function persistAllLocal(){
+  localStorage.setItem('truss_profile',JSON.stringify(profile));
+  localStorage.setItem('truss_proposals',JSON.stringify(proposals));
+  localStorage.setItem('truss_settings',JSON.stringify(settings));
+  localStorage.setItem('truss_pricebook',JSON.stringify(pricebook));
+  localStorage.setItem('truss_invoices',JSON.stringify(invoices));
+  localStorage.setItem('truss_clients',JSON.stringify(clientMeta));
+}
+async function loadCloud(){
+  _cloudReady=false;
+  if(!currentUser||!currentUser.id) return;
+  let row=null;
+  try{
+    const { data, error } = await sb.from('user_data').select('data').eq('user_id',currentUser.id).maybeSingle();
+    if(error) throw error;
+    row=data;
+  }catch(e){ console.warn('Cloud load failed — using local cache:',e.message); _cloudReady=true; return; }
+  const owner=localStorage.getItem('truss_dataOwner');
+  if(row && row.data && Object.keys(row.data).length){
+    const d=row.data;                              // hydrate in-memory state from the cloud
+    profile   = d.profile!==undefined ? d.profile : null;
+    proposals = Array.isArray(d.proposals)? d.proposals : [];
+    settings  = d.settings || {};
+    pricebook = Array.isArray(d.pricebook)? d.pricebook : [];
+    invoices  = Array.isArray(d.invoices)? d.invoices : [];
+    clientMeta= d.clients || {};
+    if(d.account){ currentUser.plan=d.account.plan||'free'; currentUser.proposalCount=d.account.proposalCount||0; currentUser.proposalMonth=d.account.proposalMonth||''; saveUser(); }
+    persistAllLocal();
+    _cloudReady=true;
+  } else {                                         // no cloud doc yet for this account
+    if(owner!==currentUser.id){                    // local cache belongs to someone else → start clean
+      profile=null; proposals=[]; settings={}; pricebook=[]; invoices=[]; clientMeta={};
+      persistAllLocal();
+    }
+    _cloudReady=true;
+    await saveCloud();                             // seed the row (their own local data, or empty)
+  }
+  localStorage.setItem('truss_dataOwner',currentUser.id);
+  _cloudReady=true;
+}
+async function saveCloud(){
+  if(!_cloudReady || !currentUser || !currentUser.id) return;
+  try{
+    const { error } = await sb.from('user_data').upsert({ user_id:currentUser.id, data:cloudPayload(), updated_at:new Date().toISOString() });
+    if(error) throw error;
+  }catch(e){ console.warn('Cloud save failed:',e.message); }
+}
+function scheduleCloudSave(){
+  if(!currentUser||!currentUser.id) return;
+  clearTimeout(_cloudTimer); _cloudTimer=setTimeout(saveCloud,1200);
+}
+
 // ════════════════════════════════════════
 // STATE
 // ════════════════════════════════════════
@@ -1226,9 +1310,13 @@ function S(k){ return k in settings ? settings[k] : DEFAULTS[k]; }
 // ════════════════════════════════════════
 // INIT
 // ════════════════════════════════════════
-function init(){
+async function init(){
   applyTheme(localStorage.getItem('truss_theme') || 'dark');
   if(location.hash.startsWith('#qpview=')){ renderClientView(location.hash.slice(8)); return; }
+  // Supabase is the source of truth for who's signed in
+  const { data:{ session } } = await sb.auth.getSession();
+  if(session && session.user){ currentUser = mapUser(session.user); saveUser(); await loadCloud(); }
+  else { currentUser = null; localStorage.removeItem('truss_user'); }
   if(!currentUser){ showScreen('landing'); return; }
   if(!profile){ showScreen('profile'); return; }
   enterWorkspace();
@@ -1245,58 +1333,56 @@ function showScreen(name){
 function scrollToFeatures(){ setTimeout(()=>document.getElementById('features-section')?.scrollIntoView({behavior:'smooth'}),100); }
 
 // ════════════════════════════════════════
-// AUTH (mock — swap for Supabase)
+// AUTH (Supabase)
 // ════════════════════════════════════════
-function doLogin(){
+async function doLogin(){
   const email = document.getElementById('login-email').value.trim();
   const pass  = document.getElementById('login-pass').value;
   const errEl = document.getElementById('login-error');
   errEl.classList.remove('show');
-  if(!email||!pass){ errEl.textContent='Please fill in all fields.'; errEl.classList.add('show'); return; }
-  if(pass.length < 6){ errEl.textContent='Invalid email or password.'; errEl.classList.add('show'); return; }
-  // TODO: Replace with Supabase auth
-  const stored = JSON.parse(localStorage.getItem('truss_users')||'[]');
-  const found  = stored.find(u=>u.email===email);
-  if(!found||found.password!==pass){ errEl.textContent='Invalid email or password.'; errEl.classList.add('show'); return; }
-  currentUser = { email:found.email, name:found.name, plan:found.plan||'free', proposalCount:found.proposalCount||0, proposalMonth:found.proposalMonth||'' };
-  saveUser();
-  afterAuth();
+  if(!email||!pass){ authErr(errEl,'Please fill in all fields.'); return; }
+  const btn=event?.target?.closest('button'); if(btn)btn.disabled=true;
+  const { data, error } = await sb.auth.signInWithPassword({ email, password:pass });
+  if(btn)btn.disabled=false;
+  if(error){ authErr(errEl, error.message); return; }
+  currentUser = mapUser(data.user); saveUser(); afterAuth();
 }
-function doSignup(){
+async function doSignup(){
   const name  = document.getElementById('signup-name').value.trim();
   const email = document.getElementById('signup-email').value.trim();
   const pass  = document.getElementById('signup-pass').value;
   const errEl = document.getElementById('signup-error');
   errEl.classList.remove('show');
-  if(!name||!email||!pass){ errEl.textContent='Please fill in all fields.'; errEl.classList.add('show'); return; }
-  if(pass.length < 6){ errEl.textContent='Password must be at least 6 characters.'; errEl.classList.add('show'); return; }
-  if(!email.includes('@')){ errEl.textContent='Please enter a valid email.'; errEl.classList.add('show'); return; }
-  // TODO: Replace with Supabase auth
-  const users = JSON.parse(localStorage.getItem('truss_users')||'[]');
-  if(users.find(u=>u.email===email)){ errEl.textContent='An account with this email already exists.'; errEl.classList.add('show'); return; }
-  const newUser = { email, name, password:pass, plan:'free', proposalCount:0, proposalMonth:'' };
-  users.push(newUser); localStorage.setItem('truss_users',JSON.stringify(users));
-  currentUser = { email, name, plan:'free', proposalCount:0, proposalMonth:'' };
-  saveUser();
-  afterAuth();
+  if(!name||!email||!pass){ authErr(errEl,'Please fill in all fields.'); return; }
+  if(pass.length < 6){ authErr(errEl,'Password must be at least 6 characters.'); return; }
+  if(!email.includes('@')){ authErr(errEl,'Please enter a valid email.'); return; }
+  const btn=event?.target?.closest('button'); if(btn)btn.disabled=true;
+  const { data, error } = await sb.auth.signUp({ email, password:pass, options:{ data:{ name }, emailRedirectTo:authRedirect } });
+  if(btn)btn.disabled=false;
+  if(error){ authErr(errEl, error.message); return; }
+  if(data.session){ currentUser = mapUser(data.user); saveUser(); afterAuth(); }   // email confirmation off → logged in
+  else { showToast('Check your email to confirm your account, then sign in'); showScreen('login'); }   // confirmation on
 }
-function doForgot(){
+async function doForgot(){
   const email = document.getElementById('forgot-email').value.trim();
   if(!email){ showToast('Enter your email address'); return; }
-  // TODO: Replace with Supabase password reset
+  const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: authRedirect });
+  if(error){ showToast(error.message); return; }
   document.getElementById('forgot-success').style.display='block';
-  showToast('Reset link sent (demo mode)');
+  showToast('Reset link sent — check your inbox');
 }
-function socialLogin(provider){
-  // TODO: Replace with Supabase OAuth
-  showToast(`${provider} login coming soon — use email for now`);
+async function socialLogin(provider){
+  const { error } = await sb.auth.signInWithOAuth({ provider, options:{ redirectTo: authRedirect } });
+  if(error) showToast(`${provider} sign-in isn't enabled yet`);
 }
-function logout(){
+async function logout(){
+  await sb.auth.signOut();
   currentUser=null; localStorage.removeItem('truss_user');
   showScreen('landing');
 }
-function saveUser(){ localStorage.setItem('truss_user',JSON.stringify(currentUser)); }
-function afterAuth(){
+function saveUser(){ localStorage.setItem('truss_user',JSON.stringify(currentUser)); scheduleCloudSave(); }
+async function afterAuth(){
+  await loadCloud();
   if(!profile) showScreen('profile');
   else enterWorkspace();
 }
@@ -1401,6 +1487,7 @@ function saveProfile(){
     hourly:v('p-hourly'),markup:v('p-markup'),typical:v('p-typical'),deposit:v('p-deposit'),validity:v('p-validity'),
     warranty:v('p-warranty'),tone:document.getElementById('p-tone').value,extra:v('p-extra')};
   localStorage.setItem('truss_profile',JSON.stringify(profile));
+  scheduleCloudSave();
   enterWorkspace(); showToast('Profile saved');
 }
 function skipProfile(){ enterWorkspace(); }
@@ -1432,7 +1519,7 @@ function saveAllSettings(){
   settings.autoNumber=document.getElementById('s-autonumber').checked;
   saveSettings();closeSettings();showToast('Settings saved');
 }
-function saveSettings(){ localStorage.setItem('truss_settings',JSON.stringify(settings)); }
+function saveSettings(){ localStorage.setItem('truss_settings',JSON.stringify(settings)); scheduleCloudSave(); }
 
 // ════════════════════════════════════════
 // TABS
@@ -1499,7 +1586,7 @@ function deleteProposal(i){
   closeStatusMenu();showToast('Deleted');
 }
 function nextNum(){ if(!S('autoNumber'))return null;const nums=proposals.map(p=>parseInt(p.num||'0')).filter(Boolean);return String((nums.length?Math.max(...nums):0)+1).padStart(3,'0'); }
-function saveProposals(){ localStorage.setItem('truss_proposals',JSON.stringify(proposals)); }
+function saveProposals(){ localStorage.setItem('truss_proposals',JSON.stringify(proposals)); scheduleCloudSave(); }
 
 // ════════════════════════════════════════
 // STATUS MENU
@@ -1842,7 +1929,7 @@ function persistPhotos(){if(currentIndex>=0&&proposals[currentIndex]){proposals[
 // ════════════════════════════════════════
 function openPriceBook(){renderPriceBook();showModal('pb');}
 function closePriceBook(){hideModal('pb');}
-function savePB(){localStorage.setItem('truss_pricebook',JSON.stringify(pricebook));}
+function savePB(){localStorage.setItem('truss_pricebook',JSON.stringify(pricebook));scheduleCloudSave();}
 function renderPriceBook(){
   const l=document.getElementById('pb-list');
   const head=estState.items.length?`<button class="btn btn-sm btn-ghost" style="margin-bottom:12px" onclick="importEstimateToBook()"><i class="ti ti-download"></i> Save current estimate items to book</button>`:'';
@@ -1898,14 +1985,14 @@ function openClientDetail(i){
     <input id="cm-address" placeholder="Address" value="${escAttr(m.address||'')}" style="width:100%;box-sizing:border-box;background:var(--bg3);border:1px solid var(--border);border-radius:var(--r);color:var(--white);padding:9px 11px;font-size:13px;margin-bottom:18px">
     <div class="dash-sec-t">Proposal history</div>${props}`;
 }
-function saveClientMeta(i){const c=_clientCache[i];if(!c)return;clientMeta[c.name]={email:document.getElementById('cm-email').value.trim(),phone:document.getElementById('cm-phone').value.trim(),address:document.getElementById('cm-address').value.trim()};localStorage.setItem('truss_clients',JSON.stringify(clientMeta));showToast('Client saved');}
+function saveClientMeta(i){const c=_clientCache[i];if(!c)return;clientMeta[c.name]={email:document.getElementById('cm-email').value.trim(),phone:document.getElementById('cm-phone').value.trim(),address:document.getElementById('cm-address').value.trim()};localStorage.setItem('truss_clients',JSON.stringify(clientMeta));scheduleCloudSave();showToast('Client saved');}
 
 // ════════════════════════════════════════
 // INVOICES
 // ════════════════════════════════════════
 function openInvoices(){renderInvoices();showModal('inv');}
 function closeInvoices(){hideModal('inv');}
-function saveInvoices(){localStorage.setItem('truss_invoices',JSON.stringify(invoices));}
+function saveInvoices(){localStorage.setItem('truss_invoices',JSON.stringify(invoices));scheduleCloudSave();}
 function renderInvoices(){
   const paid=invoices.filter(i=>i.status==='paid').reduce((s,i)=>s+i.amount,0);
   const outstanding=invoices.filter(i=>i.status!=='paid').reduce((s,i)=>s+i.amount,0);
